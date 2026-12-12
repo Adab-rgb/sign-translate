@@ -1,36 +1,43 @@
 """
-Sign language -> text demo using Gemini's video understanding.
-Purpose: show what a general-purpose multimodal model can and cannot do,
-and log every test so the results can go into the barriers report.
+Sign language -> text demo with a choice of AI provider:
+  - Gemini  : accepts video directly
+  - ChatGPT : image-only API, so we sample frames from the clip
+  - Claude  : image-only API, so we sample frames from the clip
+Every test is logged to test_log.csv so providers can be compared in the report.
 
 Setup:
-    pip install streamlit google-genai opencv-python pandas
-    export GEMINI_API_KEY="your-key"      (Windows: set GEMINI_API_KEY=your-key)
+    pip install -r requirements.txt
+    Keys (set whichever providers you want to use), in .streamlit/secrets.toml or env vars:
+        GEMINI_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY
     streamlit run app.py
 """
 
+import base64
 import os
 import tempfile
 import time
 from datetime import datetime
 
+import cv2
 import pandas as pd
 import streamlit as st
-from google import genai
 
-# Model names change often. Check the current list at ai.google.dev and edit here.
-DEFAULT_MODEL = "gemini-3.5-flash-lite"
+# Model names change often. Edit these defaults, or type another name in the sidebar.
+PROVIDERS = {
+    "Gemini": {"env": "GEMINI_API_KEY", "model": "gemini-3.5-flash-lite", "input": "video"},
+    "ChatGPT (OpenAI)": {"env": "OPENAI_API_KEY", "model": "gpt-5.6-terra", "input": "frames"},
+    "Claude (Anthropic)": {"env": "ANTHROPIC_API_KEY", "model": "claude-sonnet-5-5", "input": "frames"},
+}
+CLAUDE_MAX_IMAGES = 100  # per-request image cap on the Claude API
 LOG_FILE = "test_log.csv"
 
-PROMPT = """You are analysing a video of a person using {language}.
+PROMPT = """{intro}
 Task: transcribe what is being signed into English.
 
 Rules:
 - Describe only what you can actually see. Do NOT guess to produce a fluent sentence.
-- If the signing is fingerspelled, list the letters you see in order.
+{frame_rule}- If the signing is fingerspelled, list the letters you see in order.
 - If a sign is unclear, write [unclear] in its place.
-- Finish with a line 'CONFIDENCE: low/medium/high' and one line on what made it hard.
-
 - If more than one person is signing, label each person consistently as
   "Observer 1", "Observer 2", etc. Identify them only by what is visible
   (position in frame, clothing). Do not guess anything else about them.
@@ -43,42 +50,53 @@ OBSERVERS: <one line per person: label + visible description, e.g. 'Observer 1: 
 TRANSLATION: <full text>
 SEGMENTS: <one per line as 'mm:ss - mm:ss | Observer N | text'; write 'n/a' for short single-signer clips>
 SIGNS OBSERVED: <comma separated list of signs/letters>
-CONFIDENCE: <level>
-NOTES: <one line>
+CONFIDENCE: <low/medium/high>
+NOTES: <one line on what made it hard>
 """
 
-st.set_page_config(page_title="Sign Language -> Text (Gemini)", layout="wide")
-st.title("Sign Language to Text: Gemini demo")
+st.set_page_config(page_title="Sign Language -> Text", layout="wide")
+st.title("Sign Language to Text: multi-model demo")
 st.caption("Research demo. Outputs are unreliable by design; that is what we are measuring.")
 
-def get_api_key() -> str:
-    """Key lives in .streamlit/secrets.toml or the GEMINI_API_KEY env var, never in code."""
+
+def get_default_key(env_name: str) -> str:
+    """Default keys live in .streamlit/secrets.toml or environment variables, never in code."""
     try:
-        return st.secrets["GEMINI_API_KEY"]
+        return st.secrets[env_name]
     except Exception:
-        return os.getenv("GEMINI_API_KEY", "")
+        return os.getenv(env_name, "")
 
-
-default_key = get_api_key()
 
 with st.sidebar:
+    provider = st.selectbox("AI model provider", list(PROVIDERS))
+    cfg = PROVIDERS[provider]
     key_input = st.text_input(
-        "Gemini API key (optional)",
+        f"{provider} API key (optional)",
         type="password",
+        key=f"key_{provider}",
         help="Leave blank to use the default key configured for this app.",
     )
-    api_key = key_input.strip() or default_key
-    model = st.text_input("Model", value=DEFAULT_MODEL)
+    api_key = key_input.strip() or get_default_key(cfg["env"])
+    model = st.text_input("Model", value=cfg["model"], key=f"model_{provider}")
     language = st.selectbox("Sign language", ["American Sign Language (ASL)", "Indian Sign Language (ISL)"])
     test_type = st.selectbox("Test type", ["Fingerspelling", "Isolated word", "Short phrase", "Sentence"])
+    if cfg["input"] == "frames":
+        st.markdown("**Frame sampling** (this provider can't take video)")
+        rate = st.slider("Frames per second to sample", 1, 6, 3,
+                         help="Signs are fast. Higher = more detail but more cost and slower.")
+        max_frames = st.slider("Max frames per clip", 10, 120, 60,
+                               help="Hard cap so long clips don't get too expensive.")
+        if provider.startswith("Claude"):
+            max_frames = min(max_frames, CLAUDE_MAX_IMAGES)
+    else:
+        rate, max_frames = 0, 0
+        st.caption("Gemini receives the full video, so motion is preserved.")
 
 tab_upload, tab_record, tab_log = st.tabs(["Upload clip", "Record from webcam", "Results log"])
 
 
 def record_webcam(seconds: int) -> str | None:
     """Record from the default webcam. Works only when Streamlit runs on your own machine."""
-    import cv2
-
     cap = cv2.VideoCapture(0)
     if not cap.isOpened():
         return None
@@ -100,7 +118,44 @@ def record_webcam(seconds: int) -> str | None:
     return path
 
 
+def extract_frames(video_path: str, per_second: int, cap_frames: int, width: int = 768):
+    """Return ([(timestamp_seconds, base64_jpeg), ...], duration_seconds)."""
+    cap = cv2.VideoCapture(video_path)
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    fps = cap.get(cv2.CAP_PROP_FPS) or 20.0
+    if total <= 0:
+        cap.release()
+        return [], 0.0
+    duration = total / fps
+    n = max(1, min(cap_frames, int(duration * per_second)))
+    indices = [int(i * total / n) for i in range(n)]
+    frames = []
+    for idx in indices:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ok, frame = cap.read()
+        if not ok:
+            continue
+        h, w = frame.shape[:2]
+        if w > width:
+            frame = cv2.resize(frame, (width, int(h * width / w)))
+        ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        if ok:
+            frames.append((idx / fps, base64.b64encode(buf).decode()))
+    cap.release()
+    return frames, duration
+
+
+def ts(seconds: float) -> str:
+    return f"{int(seconds // 60):02d}:{int(seconds % 60):02d}"
+
+
 def ask_gemini(video_path: str) -> str:
+    from google import genai
+
+    prompt = PROMPT.format(
+        intro=f"You are analysing a video of a person (or people) using {language}.",
+        frame_rule="",
+    )
     client = genai.Client(api_key=api_key)
     uploaded = client.files.upload(file=video_path)
     while uploaded.state.name == "PROCESSING":  # wait for server-side video processing
@@ -108,34 +163,79 @@ def ask_gemini(video_path: str) -> str:
         uploaded = client.files.get(name=uploaded.name)
     if uploaded.state.name != "ACTIVE":
         raise RuntimeError(f"File processing failed: {uploaded.state.name}")
-    resp = client.models.generate_content(
-        model=model,
-        contents=[uploaded, PROMPT.format(language=language)],
-    )
+    resp = client.models.generate_content(model=model, contents=[uploaded, prompt])
     return resp.text
+
+
+def ask_frame_model(video_path: str) -> tuple[str, int]:
+    frames, duration = extract_frames(video_path, rate, max_frames)
+    if not frames:
+        raise RuntimeError("Could not read any frames from this video.")
+    prompt = PROMPT.format(
+        intro=(f"You are analysing {len(frames)} still frames sampled in order from a "
+               f"{duration:.0f}-second video of a person (or people) using {language}. "
+               "Each frame is preceded by its timestamp."),
+        frame_rule=("- Signs involve motion and you only have still frames, so if a sign cannot "
+                    "be identified from the frames, write [unclear] in its place.\n"),
+    )
+    if provider.startswith("ChatGPT"):
+        from openai import OpenAI
+
+        content = [{"type": "input_text", "text": prompt}]
+        for t, b64 in frames:
+            content.append({"type": "input_text", "text": f"Frame at {ts(t)}"})
+            content.append({"type": "input_image", "image_url": f"data:image/jpeg;base64,{b64}"})
+        client = OpenAI(api_key=api_key)
+        resp = client.responses.create(model=model, input=[{"role": "user", "content": content}])
+        return resp.output_text, len(frames)
+
+    import anthropic
+
+    content = [{"type": "text", "text": prompt}]
+    for t, b64 in frames:
+        content.append({"type": "text", "text": f"Frame at {ts(t)}"})
+        content.append({"type": "image",
+                        "source": {"type": "base64", "media_type": "image/jpeg", "data": b64}})
+    client = anthropic.Anthropic(api_key=api_key)
+    resp = client.messages.create(
+        model=model,
+        max_tokens=2000,
+        messages=[{"role": "user", "content": content}],
+    )
+    return "".join(b.text for b in resp.content if b.type == "text"), len(frames)
 
 
 def run_test(video_path: str, expected: str):
     if not api_key:
-        st.error("No API key found. Paste one in the sidebar, or set GEMINI_API_KEY in .streamlit/secrets.toml or as an environment variable.")
+        st.error(f"No {provider} API key found. Paste one in the sidebar, or set {cfg['env']} in "
+                 ".streamlit/secrets.toml or as an environment variable.")
         return
     st.video(video_path)
-    with st.spinner("Sending to Gemini..."):
+    with st.spinner(f"Sending to {provider}..."):
         start = time.time()
         try:
-            output = ask_gemini(video_path)
+            if cfg["input"] == "video":
+                output, n_frames = ask_gemini(video_path), "video"
+            else:
+                output, n_frames = ask_frame_model(video_path)
+        except ImportError as e:
+            st.error(f"Missing package: {e}. Run: pip install -r requirements.txt")
+            return
         except Exception as e:  # show API errors (quota, bad model name, etc.)
             st.error(f"API error: {e}")
             return
         latency = round(time.time() - start, 1)
-    st.subheader("Gemini output")
+    st.subheader(f"{provider} output")
     st.code(output)
-    st.caption(f"Latency: {latency}s")
+    st.caption(f"Latency: {latency}s | Input: {n_frames if n_frames == 'video' else f'{n_frames} frames'}")
 
     row = {
         "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "provider": provider,
+        "model": model,
         "language": language,
         "test_type": test_type,
+        "input": n_frames,
         "expected": expected,
         "model_output": output.replace("\n", " | "),
         "latency_s": latency,
@@ -174,11 +274,17 @@ with tab_log:
             edited.to_csv(LOG_FILE, index=False)
             st.success("Saved.")
         col = "correct (fill in)"
-        if col in edited and edited[col].astype(str).str.lower().isin(["y", "n"]).any():
-            marked = edited[edited[col].astype(str).str.lower().isin(["y", "n"])]
-            acc = (marked[col].astype(str).str.lower() == "y").mean() * 100
-            st.metric("Accuracy on marked tests (type y or n in the column)", f"{acc:.0f}%")
+        if col in edited:
+            marked = edited[edited[col].astype(str).str.lower().isin(["y", "n"])].copy()
+            if not marked.empty:
+                marked["ok"] = marked[col].astype(str).str.lower() == "y"
+                st.metric("Overall accuracy on marked tests", f"{marked['ok'].mean() * 100:.0f}%")
+                if "provider" in marked:
+                    st.caption("Accuracy by provider (type y or n in the 'correct' column)")
+                    st.dataframe(
+                        marked.groupby("provider")["ok"].agg(tests="count", accuracy="mean")
+                        .assign(accuracy=lambda d: (d["accuracy"] * 100).round(0)),
+                        use_container_width=True,
+                    )
     else:
         st.info("No tests logged yet.")
-
-
